@@ -1,0 +1,75 @@
+# Easy Rental backend (hexagonal WebFlux) — rental.yowyob.com/rental-api.
+# Auth/relais via kernel (client easy-rental-backend, clé cote serveur). Sidecars Postgres+Redis,
+# Kafka mutualisé, Elasticsearch réutilisé (kernel-network).
+services:
+  rental-backend:
+    image: "${APP_IMAGE:?APP_IMAGE requis}"
+    container_name: easy-rental-backend
+    pull_policy: always
+    restart: unless-stopped
+    env_file: [.env]
+    environment:
+      SERVER_PORT: "8081"
+      SERVER_FORWARD_HEADERS_STRATEGY: "framework"
+      SPRING_R2DBC_URL: "r2dbc:postgresql://rental-db:5432/easyrental"
+      SPRING_R2DBC_USERNAME: "easyrental"
+      SPRING_R2DBC_PASSWORD: "${RENTAL_DB_PASSWORD:?RENTAL_DB_PASSWORD requis dans .env}"
+      SPRING_LIQUIBASE_URL: "jdbc:postgresql://rental-db:5432/easyrental"
+      SPRING_LIQUIBASE_USER: "easyrental"
+      SPRING_LIQUIBASE_PASSWORD: "${RENTAL_DB_PASSWORD:?RENTAL_DB_PASSWORD requis dans .env}"
+      SPRING_DATA_REDIS_HOST: "rental-redis"
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: "yowyob-shared-kafka:9092"
+      SPRING_ELASTICSEARCH_URIS: "http://kernel-core-elasticsearch-1:9200"
+      KERNEL_BASE_URL: "https://kernel-core.yowyob.com"
+      KERNEL_CLIENT_ID: "easy-rental-backend"
+      KERNEL_API_KEY: "${RENTAL_KERNEL_API_KEY:?RENTAL_KERNEL_API_KEY requis dans .env}"
+      KERNEL_TENANT_ID: "11111111-1111-1111-1111-111111111111"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/ >/dev/null 2>&1 || wget -qO- http://localhost:8081/actuator/health >/dev/null 2>&1; [ $? -lt 8 ] && exit 0 || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 20
+      start_period: 120s
+    logging: { driver: "json-file", options: { max-size: "50m", max-file: "5" } }
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.rental-api.rule=Host(`rental.yowyob.com`) && PathPrefix(`/rental-api`)"
+      - "traefik.http.routers.rental-api.entrypoints=websecure"
+      - "traefik.http.routers.rental-api.tls=true"
+      - "traefik.http.routers.rental-api.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.rental-api.priority=100"
+      - "traefik.http.middlewares.rental-api-strip.stripprefix.prefixes=/rental-api"
+      - "traefik.http.routers.rental-api.middlewares=rental-api-strip"
+      - "traefik.http.services.rental-api.loadbalancer.server.port=8081"
+      - "traefik.docker.network=yowyob"
+    depends_on:
+      rental-db: { condition: service_healthy }
+      rental-redis: { condition: service_healthy }
+    networks: [yowyob, rental-net, kernel-network]
+  rental-db:
+    image: postgres:16-alpine
+    container_name: easy-rental-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "easyrental"
+      POSTGRES_USER: "easyrental"
+      POSTGRES_PASSWORD: "${RENTAL_DB_PASSWORD:?RENTAL_DB_PASSWORD requis dans .env}"
+    volumes: [rental-db-data:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL","pg_isready -U easyrental -d easyrental"], interval: 5s, timeout: 5s, retries: 12 }
+    networks: [rental-net]
+  rental-redis:
+    image: redis:7-alpine
+    container_name: easy-rental-redis
+    restart: unless-stopped
+    command: ["redis-server","--appendonly","yes"]
+    volumes: [rental-redis-data:/data]
+    healthcheck: { test: ["CMD","redis-cli","ping"], interval: 10s, timeout: 5s, retries: 5 }
+    networks: [rental-net]
+volumes:
+  rental-db-data:
+  rental-redis-data:
+networks:
+  yowyob: { external: true, name: yowyob }
+  kernel-network: { external: true, name: kernel-network }
+  rental-net: { name: easy-rental-net }
