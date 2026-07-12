@@ -21,7 +21,7 @@ services:
       SPRING_DATA_REDIS_PORT: "6379"
       SPRING_KAFKA_BOOTSTRAP_SERVERS: "yowyob-shared-kafka:9092"
       SPRING_ELASTICSEARCH_URIS: "http://kernel-core-elasticsearch-1:9200"
-      KERNEL_BASE_URL: "https://kernel-core.yowyob.com"
+      KERNEL_BASE_URL: "https://kernel-core.yowyob.com/kernel-api"
       KERNEL_CLIENT_ID: "easy-rental-backend"
       KERNEL_API_KEY: "${RENTAL_KERNEL_API_KEY:?RENTAL_KERNEL_API_KEY requis dans .env}"
       KERNEL_TENANT_ID: "11111111-1111-1111-1111-111111111111"
