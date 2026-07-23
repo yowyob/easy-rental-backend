@@ -2,7 +2,6 @@ package com.yowyob.easyrental.modules.vehicle.application;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.yowyob.easyrental.config.EasyRentalProperties;
 import com.yowyob.easyrental.kernel.config.KernelClientProperties;
 import com.yowyob.easyrental.kernel.infrastructure.KernelContextHolder;
 import com.yowyob.easyrental.kernel.infrastructure.KernelResponseSupport;
@@ -65,7 +64,6 @@ public class VehicleUseCaseImpl implements VehicleUseCase {
     private final ObjectMapper objectMapper;
     private final KernelClientProperties kernelProperties;
     private final KernelResourceAdapter kernelResourceAdapter;
-    private final EasyRentalProperties easyRentalProperties;
 
     private static final Duration KERNEL_VEHICLE_TIMEOUT = Duration.ofSeconds(12);
 
@@ -74,12 +72,6 @@ public class VehicleUseCaseImpl implements VehicleUseCase {
         return organizationRepository.findById(Objects.requireNonNull(orgId))
                 .switchIfEmpty(Mono.<OrganizationEntity>error(new RuntimeException("Organisation non trouvée")))
                 .flatMap(org -> {
-                    if (kernelProperties.isIntegrationEnabled()
-                            && org.getGovernanceStatus() != null
-                            && !"APPROVED".equalsIgnoreCase(org.getGovernanceStatus())) {
-                        return Mono.error(new RuntimeException(
-                                "ORG_NOT_APPROVED: Organisation must be approved before creating vehicles"));
-                    }
                     if (kernelProperties.isIntegrationEnabled() && org.getKernelOrganizationId() != null) {
                         return createVehicleViaKernel(org, orgId, request);
                     }
@@ -107,6 +99,8 @@ public class VehicleUseCaseImpl implements VehicleUseCase {
                                                             + ")"));
                                         }
                                         Map<String, Object> payload = buildKernelResourcePayload(request);
+                                        // User token OWNER a resources:write si l'organisation est souscrite
+                                        // au service RESOURCE (fait automatiquement à l'onboarding).
                                         return kernelResourceAdapter.createResource(
                                                         org.getKernelOrganizationId(),
                                                         agency.getKernelAgencyId(),
@@ -123,9 +117,6 @@ public class VehicleUseCaseImpl implements VehicleUseCase {
     }
 
     private boolean shouldFallbackToLocalVehicle(Throwable ex) {
-        if (!easyRentalProperties.getVehicle().isAllowLocalFallback()) {
-            return false;
-        }
         Throwable current = ex;
         while (current != null) {
             String message = current.getMessage() != null ? current.getMessage() : "";
@@ -147,8 +138,15 @@ public class VehicleUseCaseImpl implements VehicleUseCase {
 
     private Map<String, Object> buildKernelResourcePayload(VehicleRequestDTO request) {
         Map<String, Object> payload = new HashMap<>();
-        payload.put("code", request.licencePlate());
-        payload.put("name", request.brand() + " " + request.model());
+        // Champs obligatoires côté kernel /api/resources :
+        // organizationId + agencyId ajoutés par KernelResourceAdapter
+        // resourceCode, name, category, serialNumber = OBLIGATOIRES ici
+        payload.put("resourceCode", request.licencePlate());
+        payload.put("name", (request.brand() + " " + request.model()).trim());
+        payload.put("category", "VEHICLE");
+        String serial = (request.vinNumber() != null && !request.vinNumber().isBlank())
+                ? request.vinNumber() : request.licencePlate();
+        payload.put("serialNumber", serial);
         payload.put("resourceType", "VEHICLE");
         payload.put("active", true);
         return payload;

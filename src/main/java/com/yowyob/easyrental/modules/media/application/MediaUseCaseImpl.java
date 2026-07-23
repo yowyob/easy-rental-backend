@@ -1,6 +1,9 @@
 package com.yowyob.easyrental.modules.media.application;
 
+import com.yowyob.easyrental.kernel.config.KernelClientProperties;
 import com.yowyob.easyrental.kernel.domain.KernelAuthClaims;
+import com.yowyob.easyrental.kernel.infrastructure.KernelContextHolder;
+import com.yowyob.easyrental.kernel.infrastructure.adapter.KernelFileAdapter;
 import com.yowyob.easyrental.kernel.security.KernelAuthenticationToken;
 import com.yowyob.easyrental.modules.auth.domain.port.out.UserRepositoryPort;
 import com.yowyob.easyrental.modules.media.domain.MediaEntity;
@@ -46,6 +49,8 @@ public class MediaUseCaseImpl implements MediaUseCase {
     private final MediaRepositoryPort mediaRepository;
     private final UserRepositoryPort userRepository;
     private final OrganizationRepositoryPort organizationRepository;
+    private final KernelFileAdapter kernelFileAdapter;
+    private final KernelClientProperties kernelProperties;
 
     // Crée le dossier au démarrage si inexistant
     @PostConstruct
@@ -61,29 +66,82 @@ public class MediaUseCaseImpl implements MediaUseCase {
         return validateUpload(filePart)
                 .then(resolveCurrentUser())
                 .flatMap(user -> {
-                    Mono<String> prefixMono;
-
-                    if ("ORGANIZATION".equals(user.getRole())) {
-                        prefixMono = organizationRepository.findByOwnerId(user.getId())
-                                .map(org -> sanitizeFilename(org.getName()))
-                                .defaultIfEmpty("org_" + user.getId());
-                    } else if ("STAFF".equals(user.getRole()) && user.getOrganizationId() != null) {
-                        prefixMono = organizationRepository.findById(user.getOrganizationId())
-                                .map(org -> sanitizeFilename(org.getName()))
-                                .defaultIfEmpty("staff_" + user.getId());
-                    } else {
-                        prefixMono = Mono.just("user_" + sanitizeFilename(user.getLastname()));
+                    if (kernelProperties.isIntegrationEnabled() && hasKernelMachineCredentials()) {
+                        return uploadViaKernel(filePart, user);
                     }
+                    if (kernelProperties.isIntegrationEnabled()) {
+                        log.warn("Kernel integration enabled but machine credentials missing "
+                                + "(X-Client-Id / X-Api-Key) — falling back to local storage.");
+                    }
+                    return uploadLocal(filePart, user);
+                });
+    }
 
-                    return prefixMono.flatMap(prefix -> {
-                        String extension = getFileExtension(filePart.filename());
-                        String uniqueName = prefix + "_" + UUID.randomUUID().toString().substring(0, 8) + extension;
-                        Path destinationFile = Paths.get(uploadDir).resolve(uniqueName).toAbsolutePath();
-                        String publicUrl = baseUrl + "/uploads/" + uniqueName;
+    private boolean hasKernelMachineCredentials() {
+        return kernelProperties.getClientId() != null
+                && !kernelProperties.getClientId().isBlank()
+                && kernelProperties.getApiKey() != null
+                && !kernelProperties.getApiKey().isBlank();
+    }
 
-                        return filePart.transferTo(Objects.requireNonNull(destinationFile))
-                                .then(saveMediaEntity(filePart, uniqueName, publicUrl, user.getId()));
-                    });
+    private Mono<MediaEntity> uploadViaKernel(FilePart filePart, UserEntity user) {
+        return KernelContextHolder.current()
+                .flatMap(ctx -> kernelFileAdapter.upload(filePart, ctx)
+                        .flatMap(result -> {
+                            // Save an internal proxy URL so the browser can display the image
+                            // without needing the kernel machine headers.
+                            String fileUrl = baseUrl + "/api/media/kernel-file/" + result.fileId();
+                            MediaEntity media = MediaEntity.builder()
+                                    .id(UUID.randomUUID())
+                                    .filename(result.filename())
+                                    .originalFilename(filePart.filename())
+                                    .fileType(filePart.headers().getContentType() != null
+                                            ? filePart.headers().getContentType().toString()
+                                            : "application/octet-stream")
+                                    .fileUrl(fileUrl)
+                                    .uploaderId(user.getId())
+                                    .createdAt(java.time.LocalDateTime.now())
+                                    .isNewRecord(true)
+                                    .build();
+                            return mediaRepository.save(media);
+                        }))
+                .onErrorResume(ex -> {
+                    log.warn("Kernel file upload failed, falling back to local: {}", ex.getMessage());
+                    return uploadLocal(filePart, user);
+                });
+    }
+
+    private Mono<MediaEntity> uploadLocal(FilePart filePart, UserEntity user) {
+        Mono<String> prefixMono;
+
+        if ("ORGANIZATION".equals(user.getRole())) {
+            prefixMono = organizationRepository.findByOwnerId(user.getId())
+                    .map(org -> sanitizeFilename(org.getName() != null ? org.getName() : "org"))
+                    .defaultIfEmpty("org_" + user.getId());
+        } else if ("STAFF".equals(user.getRole()) && user.getOrganizationId() != null) {
+            prefixMono = organizationRepository.findById(user.getOrganizationId())
+                    .map(org -> sanitizeFilename(org.getName() != null ? org.getName() : "org"))
+                    .defaultIfEmpty("staff_" + user.getId());
+        } else {
+            String lastname = user.getLastname() != null ? user.getLastname() : "user";
+            prefixMono = Mono.just("user_" + sanitizeFilename(lastname));
+        }
+
+        return prefixMono
+                .doOnNext(prefix -> log.info("[uploadLocal] prefix={}", prefix))
+                .flatMap(prefix -> {
+                    String extension = getFileExtension(filePart.filename());
+                    String uniqueName = prefix + "_" + UUID.randomUUID().toString().substring(0, 8) + extension;
+                    Path destinationFile = Paths.get(uploadDir).resolve(uniqueName).toAbsolutePath();
+                    String publicUrl = baseUrl + "/uploads/" + uniqueName;
+                    log.info("[uploadLocal] writing to {}", destinationFile);
+
+                    return filePart.transferTo(Objects.requireNonNull(destinationFile))
+                            .doOnSuccess(v -> log.info("[uploadLocal] transferTo complete for {}", uniqueName))
+                            .doOnError(ex -> log.error("[uploadLocal] transferTo failed: {}", ex.getMessage(), ex))
+                            .then(saveMediaEntity(filePart, uniqueName, publicUrl, user.getId()))
+                            .doOnSuccess(m -> log.info("[uploadLocal] saved id={} url={}", m.getId(), m.getFileUrl()))
+                            .doOnError(ex -> log.error("[uploadLocal] save failed: {}", ex.getMessage(), ex));
                 });
     }
 

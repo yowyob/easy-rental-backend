@@ -11,8 +11,10 @@ import com.yowyob.easyrental.modules.subscription.domain.port.in.SubscriptionUse
 import com.yowyob.easyrental.shared.enums.PaymentMethod;
 import com.yowyob.easyrental.modules.subscription.dto.SubscriptionResponseDTO;
 import com.yowyob.easyrental.modules.subscription.domain.port.out.SubscriptionPlanRepositoryPort;
+import com.yowyob.easyrental.kernel.application.KernelBusinessActorProvisioningService;
 import com.yowyob.easyrental.kernel.application.KernelOrganizationBootstrapService;
 import com.yowyob.easyrental.kernel.application.KernelLocalOrganizationLinkService;
+import com.yowyob.easyrental.kernel.application.KernelOwnerAssignmentService;
 import com.yowyob.easyrental.kernel.config.KernelClientProperties;
 import com.yowyob.easyrental.kernel.domain.KernelRequestContext;
 import com.yowyob.easyrental.kernel.infrastructure.KernelContextHolder;
@@ -24,7 +26,6 @@ import com.yowyob.easyrental.modules.auth.domain.UserEntity;
 import com.yowyob.easyrental.modules.auth.domain.port.out.UserRepositoryPort;
 import com.yowyob.easyrental.modules.organization.domain.OrganizationEntity;
 import com.yowyob.easyrental.modules.organization.domain.port.in.OrganizationUseCase;
-import com.yowyob.easyrental.modules.vehicle.domain.port.out.VehicleRepositoryPort;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.codec.multipart.FilePart;
 import org.springframework.security.core.context.ReactiveSecurityContextHolder;
@@ -48,37 +49,21 @@ public class OrganizationUseCaseImpl implements OrganizationUseCase {
     private final MediaUseCase mediaService;
     private final UserRepositoryPort userRepository;
     private final SubscriptionUseCase subscriptionUseCase;
-    private final VehicleRepositoryPort vehicleRepository;
     private final KernelClientProperties kernelProperties;
     private final KernelOrganizationAdapter kernelOrganizationAdapter;
     private final KernelOrganizationBootstrapService kernelOrganizationBootstrapService;
     private final KernelLocalOrganizationLinkService kernelLocalOrganizationLinkService;
+    private final KernelOwnerAssignmentService kernelOwnerAssignmentService;
+    private final KernelBusinessActorProvisioningService kernelBusinessActorProvisioningService;
 
     public Mono<OrgResponseDTO> getOrganization(UUID id) {
         return organizationRepository.findById(id)
-                .flatMap(this::toDtoWithLiveVehicleCount)
+                .map(orgMapper::toDto)
                 .switchIfEmpty(Mono.error(new RuntimeException("Organization not found")));
     }
 
     public Flux<OrgResponseDTO> getAllOrganizations() {
-        return organizationRepository.findAll().flatMap(this::toDtoWithLiveVehicleCount);
-    }
-
-    /**
-     * Admin quotas must reflect the real vehicles table, not a denormalized counter that can drift.
-     */
-    private Mono<OrgResponseDTO> toDtoWithLiveVehicleCount(OrganizationEntity org) {
-        return vehicleRepository.countByOrganizationId(org.getId())
-                .defaultIfEmpty(0L)
-                .flatMap(count -> {
-                    int live = count.intValue();
-                    Integer stored = org.getCurrentVehicles();
-                    if (stored != null && stored == live) {
-                        return Mono.just(orgMapper.toDto(org));
-                    }
-                    org.setCurrentVehicles(live);
-                    return organizationRepository.save(org).map(orgMapper::toDto);
-                });
+        return organizationRepository.findAll().map(orgMapper::toDto);
     }
 
     @Transactional
@@ -157,8 +142,15 @@ public class OrganizationUseCaseImpl implements OrganizationUseCase {
     }
 
     private Mono<OrgResponseDTO> localCompleteOnboarding(UserEntity user, OrgUpdateDTO request) {
-        return planRepository.findByName("FREE")
-                .switchIfEmpty(Mono.error(new ValidationException("Plan FREE not configured")))
+        // Le user peut avoir été marqué FREELANCE au signup (parcours /organisation/freelance-signup)
+        // Sinon accountType='COMPANY' par défaut sur la colonne organisations.
+        String accountType = user.getAccountType() != null && !user.getAccountType().isBlank()
+                ? user.getAccountType()
+                : "COMPANY";
+        // Pour un freelance, on choisit le plan FREELANCE_FREE au lieu de FREE
+        String defaultPlan = "FREELANCE".equalsIgnoreCase(accountType) ? "FREELANCE_FREE" : "FREE";
+        return planRepository.findByName(defaultPlan)
+                .switchIfEmpty(Mono.error(new ValidationException("Plan " + defaultPlan + " not configured")))
                 .flatMap(freePlan -> {
                     OrganizationEntity org = OrganizationEntity.builder()
                             .id(UUID.randomUUID())
@@ -167,6 +159,7 @@ public class OrganizationUseCaseImpl implements OrganizationUseCase {
                             .subscriptionPlanId(freePlan.getId())
                             .subscriptionAutoRenew(true)
                             .isVerified(false)
+                            .accountType(accountType)
                             .isDriverBookingRequired(
                                     request.isDriverBookingRequired() != null && request.isDriverBookingRequired())
                             .isNewRecord(true)
@@ -196,12 +189,31 @@ public class OrganizationUseCaseImpl implements OrganizationUseCase {
                         return Mono.error(new ValidationException(
                                 "Missing kernel session. Please sign in again."));
                     }
-                    return Mono.just(ctx);
+                    // Safety-net #1 : attribuer OWNER au user (idempotent).
+                    Mono<Void> ensureOwner = user.getKernelUserId() != null
+                            ? kernelOwnerAssignmentService.assignOwnerRole(user.getKernelUserId())
+                            : Mono.empty();
+                    // Safety-net #2 : créer + approuver le profil business actor si absent.
+                    // Retourne le PROFILE ID (à utiliser comme businessActorId, DIFFÉRENT de l'actorId user).
+                    return ensureOwner.then(
+                            kernelBusinessActorProvisioningService.ensureApprovedBusinessActor(
+                                    ctx, user.getFirstname(), user.getLastname(),
+                                    "ER-" + UUID.randomUUID().toString().substring(0, 8)))
+                            .switchIfEmpty(resolveKernelActorId(user, ctx))
+                            .map(businessActorProfileId -> new Object[]{ctx, businessActorProfileId});
                 })
-                .flatMap(ctx -> planRepository.findByName("FREE")
-                        .switchIfEmpty(Mono.error(new ValidationException("Plan FREE not configured")))
-                        .flatMap(freePlan -> resolveKernelActorId(user, ctx)
-                                .flatMap(actorId -> {
+                .flatMap(pair -> {
+                    KernelRequestContext ctx = (KernelRequestContext) pair[0];
+                    UUID businessActorProfileId = (UUID) pair[1];
+                    // Choix du plan par défaut selon le type de compte du user
+                    String initialPlan = user.getAccountType() != null
+                            && "FREELANCE".equalsIgnoreCase(user.getAccountType())
+                            ? "FREELANCE_FREE" : "FREE";
+                    return planRepository.findByName(initialPlan)
+                        .switchIfEmpty(Mono.error(
+                                new ValidationException("Plan " + initialPlan + " not configured")))
+                        .flatMap(freePlan -> {
+                                    UUID actorId = businessActorProfileId;
                                     Map<String, Object> orgPayload = new HashMap<>();
                                     orgPayload.put("businessActorId", actorId.toString());
                                     orgPayload.put("code", "ORG-" + UUID.randomUUID().toString()
@@ -217,6 +229,11 @@ public class OrganizationUseCaseImpl implements OrganizationUseCase {
                                                 String governance = kernelOrg.path("governanceStatus")
                                                         .asText("PENDING_APPROVAL");
 
+                                                // Propager le flag FREELANCE stocké sur le user au signup.
+                                                String accountType = user.getAccountType() != null
+                                                        && !user.getAccountType().isBlank()
+                                                        ? user.getAccountType()
+                                                        : "COMPANY";
                                                 OrganizationEntity org = OrganizationEntity.builder()
                                                         .id(UUID.randomUUID())
                                                         .ownerId(user.getId())
@@ -224,6 +241,7 @@ public class OrganizationUseCaseImpl implements OrganizationUseCase {
                                                         .subscriptionPlanId(freePlan.getId())
                                                         .subscriptionAutoRenew(true)
                                                         .isVerified(false)
+                                                        .accountType(accountType)
                                                         .isDriverBookingRequired(
                                                                 request.isDriverBookingRequired() != null
                                                                         && request.isDriverBookingRequired())
@@ -252,7 +270,8 @@ public class OrganizationUseCaseImpl implements OrganizationUseCase {
                                                                                 freePlan.getName(), null))
                                                                 .thenReturn(savedOrg));
                                             });
-                                })))
+                                });
+                })
                 .map(orgMapper::toDto);
     }
 

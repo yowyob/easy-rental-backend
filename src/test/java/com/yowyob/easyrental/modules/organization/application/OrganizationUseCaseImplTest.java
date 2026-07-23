@@ -5,8 +5,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.yowyob.easyrental.kernel.config.KernelClientProperties;
 import com.yowyob.easyrental.kernel.domain.KernelRequestContext;
 import com.yowyob.easyrental.kernel.infrastructure.KernelContextHolder;
-import com.yowyob.easyrental.kernel.application.KernelOrganizationBootstrapService;
+import com.yowyob.easyrental.kernel.application.KernelBusinessActorProvisioningService;
 import com.yowyob.easyrental.kernel.application.KernelLocalOrganizationLinkService;
+import com.yowyob.easyrental.kernel.application.KernelOrganizationBootstrapService;
+import com.yowyob.easyrental.kernel.application.KernelOwnerAssignmentService;
 import com.yowyob.easyrental.kernel.infrastructure.adapter.KernelOrganizationAdapter;
 import com.yowyob.easyrental.modules.auth.domain.UserEntity;
 import com.yowyob.easyrental.modules.auth.domain.port.out.UserRepositoryPort;
@@ -20,7 +22,6 @@ import com.yowyob.easyrental.modules.subscription.domain.port.in.SubscriptionUse
 import com.yowyob.easyrental.modules.subscription.domain.port.out.SubscriptionPlanRepositoryPort;
 import com.yowyob.easyrental.modules.subscription.domain.SubscriptionPlanEntity;
 import com.yowyob.easyrental.modules.subscription.dto.SubscriptionResponseDTO;
-import com.yowyob.easyrental.modules.vehicle.domain.port.out.VehicleRepositoryPort;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import com.yowyob.easyrental.shared.enums.PaymentMethod;
@@ -55,11 +56,12 @@ class OrganizationUseCaseImplTest {
     @Mock private MediaUseCase mediaService;
     @Mock private UserRepositoryPort userRepository;
     @Mock private SubscriptionUseCase subscriptionUseCase;
-    @Mock private VehicleRepositoryPort vehicleRepository;
     @Mock private KernelClientProperties kernelProperties;
     @Mock private KernelOrganizationAdapter kernelOrganizationAdapter;
     @Mock private KernelOrganizationBootstrapService kernelOrganizationBootstrapService;
     @Mock private KernelLocalOrganizationLinkService kernelLocalOrganizationLinkService;
+    @Mock private KernelOwnerAssignmentService kernelOwnerAssignmentService;
+    @Mock private KernelBusinessActorProvisioningService kernelBusinessActorProvisioningService;
 
     private OrganizationUseCaseImpl organizationUseCase;
 
@@ -72,15 +74,15 @@ class OrganizationUseCaseImplTest {
                 mediaService,
                 userRepository,
                 subscriptionUseCase,
-                vehicleRepository,
                 kernelProperties,
                 kernelOrganizationAdapter,
                 kernelOrganizationBootstrapService,
-                kernelLocalOrganizationLinkService);
+                kernelLocalOrganizationLinkService,
+                kernelOwnerAssignmentService,
+                kernelBusinessActorProvisioningService);
         lenient().when(kernelProperties.isIntegrationEnabled()).thenReturn(false);
         lenient().when(kernelLocalOrganizationLinkService.ensureLocalOrganization(any(), any()))
                 .thenReturn(Mono.empty());
-        lenient().when(vehicleRepository.countByOrganizationId(any())).thenReturn(Mono.just(0L));
     }
 
     @Test

@@ -83,12 +83,59 @@ public class KernelAuthAdapter {
                         .map(data -> KernelLoginResult.authenticated(data.path("accessToken").asText())));
     }
 
+    public Mono<KernelLoginResult> refresh(String refreshToken) {
+        return kernelWebClient.post()
+                .uri("/api/auth/refresh")
+                .headers(this::applyMachineHeaders)
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(Map.of("refreshToken", refreshToken))
+                .exchangeToMono(response -> response.bodyToMono(JsonNode.class)
+                        .flatMap(body -> KernelResponseSupport.unwrapData(body)
+                                .map(data -> {
+                                    String newToken = resolveAccessToken(data);
+                                    if (newToken == null) {
+                                        throw new com.yowyob.easyrental.shared.exception.ValidationException(
+                                                "KERNEL_REFRESH_FAILED: Le refresh du token kernel a échoué.");
+                                    }
+                                    return KernelLoginResult.authenticated(newToken);
+                                })));
+    }
+
+    public Mono<JsonNode> requestEmailVerification(KernelRequestContext context) {
+        return kernelWebClient.post()
+                .uri("/api/auth/email-verification/request")
+                .headers(headers -> {
+                    this.applyMachineHeaders(headers);
+                    context.bearerToken().ifPresent(token -> headers.set(HttpHeaders.AUTHORIZATION, "Bearer " + token));
+                })
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(Map.of())
+                .exchangeToMono(response -> response.bodyToMono(JsonNode.class)
+                        .flatMap(KernelResponseSupport::unwrapData));
+    }
+
+    public Mono<JsonNode> confirmEmailVerification(String verificationToken, KernelRequestContext context) {
+        return kernelWebClient.post()
+                .uri("/api/auth/email-verification/confirm")
+                .headers(headers -> {
+                    this.applyMachineHeaders(headers);
+                    context.bearerToken().ifPresent(token -> headers.set(HttpHeaders.AUTHORIZATION, "Bearer " + token));
+                })
+                .contentType(MediaType.APPLICATION_JSON)
+                .bodyValue(Map.of("verificationToken", verificationToken))
+                .exchangeToMono(response -> response.bodyToMono(JsonNode.class)
+                        .flatMap(KernelResponseSupport::unwrapData));
+    }
+
     public Mono<JsonNode> getCurrentUser(KernelRequestContext context) {
         return kernelHttpPort.get("/api/users/me", context);
     }
 
     public Mono<JsonNode> signUp(Map<String, Object> payload) {
-        return kernelHttpPort.post("/api/auth/sign-up", payload, KernelRequestContext.empty());
+        // sign-up est un endpoint public : Kernel refuse (401 vide) si un
+        // Authorization est envoyé. On utilise le contexte anonyme pour
+        // empêcher le fallback sur le token app platform-admin.
+        return kernelHttpPort.post("/api/auth/sign-up", payload, KernelRequestContext.publicEndpoint());
     }
 
     private void applyMachineHeaders(HttpHeaders headers) {

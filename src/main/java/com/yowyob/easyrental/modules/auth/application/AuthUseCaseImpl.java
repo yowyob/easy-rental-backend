@@ -2,19 +2,25 @@ package com.yowyob.easyrental.modules.auth.application;
 
 import com.yowyob.easyrental.config.EasyRentalProperties;
 import com.yowyob.easyrental.kernel.application.KernelOrganizationBootstrapService;
+import com.yowyob.easyrental.kernel.application.KernelOwnerAssignmentService;
 import com.yowyob.easyrental.kernel.application.KernelSessionStore;
+import com.yowyob.easyrental.kernel.application.KernelUsernameGenerator;
 import com.yowyob.easyrental.kernel.application.KernelUserMappingService;
 import com.yowyob.easyrental.kernel.config.KernelClientProperties;
 import com.yowyob.easyrental.kernel.domain.KernelRequestContext;
 import com.yowyob.easyrental.kernel.infrastructure.KernelContextHolder;
 import com.yowyob.easyrental.kernel.infrastructure.adapter.KernelAuthAdapter;
 import com.yowyob.easyrental.kernel.infrastructure.adapter.KernelOrganizationAdapter;
+import com.yowyob.easyrental.kernel.infrastructure.adapter.KernelTpAdapter;
 import com.yowyob.easyrental.modules.auth.domain.UserEntity;
 import com.yowyob.easyrental.modules.auth.domain.port.in.AuthUseCase;
 import com.yowyob.easyrental.modules.auth.domain.port.out.UserRepositoryPort;
 import com.yowyob.easyrental.modules.auth.dto.AuthResponse;
 import com.yowyob.easyrental.modules.auth.dto.LoginRequest;
+import com.yowyob.easyrental.modules.agency.domain.AgencyEntity;
+import com.yowyob.easyrental.modules.agency.domain.port.out.AgencyRepositoryPort;
 import com.yowyob.easyrental.modules.auth.dto.RegisterClientResponse;
+import com.yowyob.easyrental.modules.auth.dto.RegisterFreelanceRequest;
 import com.yowyob.easyrental.modules.auth.dto.RegisterRequest;
 import com.yowyob.easyrental.modules.organization.domain.OrganizationEntity;
 import com.yowyob.easyrental.modules.organization.domain.port.out.OrganizationRepositoryPort;
@@ -29,6 +35,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -42,6 +49,7 @@ import reactor.core.publisher.Mono;
  * @author Easy Rental Team
  * @since 2026-06-26
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class AuthUseCaseImpl implements AuthUseCase {
@@ -60,6 +68,9 @@ public class AuthUseCaseImpl implements AuthUseCase {
     private final KernelUserMappingService kernelUserMappingService;
     private final KernelSessionStore kernelSessionStore;
     private final EasyRentalProperties easyRentalProperties;
+    private final KernelTpAdapter kernelTpAdapter;
+    private final AgencyRepositoryPort agencyRepository;
+    private final KernelOwnerAssignmentService kernelOwnerAssignmentService;
 
     @Override
     public Mono<AuthResponse> login(LoginRequest request) {
@@ -112,16 +123,26 @@ public class AuthUseCaseImpl implements AuthUseCase {
     }
 
     private Mono<AuthResponse> kernelLogin(LoginRequest request) {
-        String principal = request.email();
-        return kernelAuthAdapter.login(principal, request.password())
-                .flatMap(result -> {
-                    if (result.mfaRequired()) {
-                        return Mono.just(AuthResponse.mfaRequired(result.mfaToken(), result.mfaChannel()));
-                    }
-                    String token = result.accessToken();
-                    return kernelUserMappingService.syncFromKernelLogin(principal, token)
-                            .map(user -> issueAuthResponse(user, token));
-                });
+        // L'utilisateur saisit son email dans l'UI, mais Kernel attend le username
+        // qu'on a stocké dans kernel_principal au moment du signup. On regarde
+        // d'abord en base locale ; si pas de mapping (compte antérieur au patch),
+        // on tente avec l'email tel quel comme fallback.
+        String email = request.email() == null ? "" : request.email().trim();
+        return userRepository.findByEmail(email)
+                .map(user -> {
+                    String stored = user.getKernelPrincipal();
+                    return stored != null && !stored.isBlank() ? stored : email;
+                })
+                .defaultIfEmpty(email)
+                .flatMap(principal -> kernelAuthAdapter.login(principal, request.password())
+                        .flatMap(result -> {
+                            if (result.mfaRequired()) {
+                                return Mono.just(AuthResponse.mfaRequired(result.mfaToken(), result.mfaChannel()));
+                            }
+                            String token = result.accessToken();
+                            return kernelUserMappingService.syncFromKernelLogin(principal, token)
+                                    .map(user -> issueAuthResponse(user, token));
+                        }));
     }
 
     private AuthResponse issueAuthResponse(UserEntity user, String kernelAccessToken) {
@@ -168,19 +189,30 @@ public class AuthUseCaseImpl implements AuthUseCase {
 
     @Override
     public Mono<AuthResponse> refreshToken(String oldToken) {
-        if (oldToken.startsWith("Bearer ")) {
+        if (oldToken != null && oldToken.startsWith("Bearer ")) {
             oldToken = oldToken.substring(7);
         }
         if (jwtUtil.validateToken(oldToken)) {
             String email = jwtUtil.getUsernameFromToken(oldToken);
+            if (kernelProperties.isIntegrationEnabled()) {
+                final String finalEmail = email;
+                return kernelSessionStore.resolve(finalEmail)
+                        .map(Mono::just)
+                        .orElseGet(() -> kernelSessionStore.resolveRefreshToken(finalEmail)
+                                .map(refreshToken -> kernelAuthAdapter.refresh(refreshToken)
+                                        .doOnSuccess(result ->
+                                                kernelSessionStore.store(finalEmail, result.accessToken()))
+                                        .onErrorResume(ex -> Mono.empty())
+                                        .thenReturn("refreshed"))
+                                .orElse(Mono.just("no-kernel-session")))
+                        .then(userRepository.findByEmail(finalEmail))
+                        .map(user -> AuthResponse.withToken(jwtUtil.generateToken(user.getEmail(), user.getRole())));
+            }
             return userRepository.findByEmail(email)
                     .map(user -> AuthResponse.withToken(jwtUtil.generateToken(user.getEmail(), user.getRole())));
         }
-        if (kernelProperties.isIntegrationEnabled()) {
-            return Mono.error(new RuntimeException(
-                    "Session expirée. Veuillez vous reconnecter."));
-        }
-        return Mono.error(new RuntimeException("Invalid Token"));
+        return Mono.error(new com.yowyob.easyrental.shared.exception.ValidationException(
+                "SESSION_EXPIRED: Token invalide ou expiré. Veuillez vous reconnecter."));
     }
 
     private static final String CLIENT_EMAIL_VERIFICATION_MESSAGE =
@@ -188,7 +220,7 @@ public class AuthUseCaseImpl implements AuthUseCase {
     private static final String CLIENT_REGISTERED_MESSAGE = "Compte client cree avec succes.";
 
     @Override
-    @Transactional
+    @Transactional(noRollbackFor = ValidationException.class)
     public Mono<RegisterClientResponse> registerClient(RegisterRequest request) {
         if (useKernelClientAuth()) {
             return kernelRegisterClient(request);
@@ -200,11 +232,15 @@ public class AuthUseCaseImpl implements AuthUseCase {
         return userRepository.findByEmail(request.email())
                 .flatMap(this::handleExistingClientOnKernelRegister)
                 .switchIfEmpty(Mono.defer(() -> {
+                    // Le pattern Kernel exige un username [A-Za-z0-9._-] sans @ :
+                    // envoyer l'email complet fait générer un placeholder pending-<uuid> par Kernel.
+                    String kernelUsername = KernelUsernameGenerator.fromEmail(request.email());
+
                     Map<String, Object> payload = new HashMap<>();
                     payload.put("tenantId", kernelProperties.getTenantId());
                     payload.put("firstName", request.firstname());
                     payload.put("lastName", request.lastname());
-                    payload.put("username", request.email());
+                    payload.put("username", kernelUsername);
                     payload.put("email", request.email());
                     payload.put("password", request.password());
                     payload.put("accountType", "BUSINESS");
@@ -213,9 +249,12 @@ public class AuthUseCaseImpl implements AuthUseCase {
                             .flatMap(signUpData -> {
                                 String status = signUpData.path("status").asText(null);
                                 UUID kernelUserId = parseUuid(signUpData.path("id").asText(null));
+                                // Récupérer le username effectivement retenu par Kernel
+                                // (il peut différer si collision : suffix -2 etc.)
+                                String effectivePrincipal = signUpData.path("username").asText(kernelUsername);
 
                                 if ("EMAIL_VERIFICATION_REQUIRED".equals(status)) {
-                                    return savePendingKernelClient(request, kernelUserId)
+                                    return savePendingKernelClient(request, kernelUserId, effectivePrincipal)
                                             .map(user -> new RegisterClientResponse(
                                                     user,
                                                     true,
@@ -229,7 +268,8 @@ public class AuthUseCaseImpl implements AuthUseCase {
                                                     + "an access token."));
                                 }
                                 return kernelUserMappingService.syncFromAccessToken(token)
-                                        .flatMap(user -> applyClientProfile(user, request, kernelUserId))
+                                        .flatMap(user -> applyClientProfile(user, request,
+                                                kernelUserId, effectivePrincipal))
                                         .map(user -> new RegisterClientResponse(
                                                 user,
                                                 false,
@@ -238,7 +278,8 @@ public class AuthUseCaseImpl implements AuthUseCase {
                 }));
     }
 
-    private Mono<UserEntity> savePendingKernelClient(RegisterRequest request, UUID kernelUserId) {
+    private Mono<UserEntity> savePendingKernelClient(RegisterRequest request, UUID kernelUserId,
+                                                     String kernelPrincipal) {
         UserEntity user = UserEntity.builder()
                 .id(UUID.randomUUID())
                 .firstname(request.firstname())
@@ -247,14 +288,19 @@ public class AuthUseCaseImpl implements AuthUseCase {
                 .email(request.email())
                 .role("CLIENT")
                 .kernelUserId(kernelUserId)
+                .kernelPrincipal(kernelPrincipal)
                 .isNewRecord(true)
                 .build();
         return userRepository.save(Objects.requireNonNull(user))
                 .doOnSuccess(saved -> eventPublisher.publishEvent(new AuditEvent("REGISTER_CLIENT", "AUTH",
-                        "New client pending email verification: " + saved.getEmail())));
+                        "New client pending email verification: " + saved.getEmail())))
+                .flatMap(saved -> KernelContextHolder.current()
+                        .flatMap(ctx -> syncClientToKernel(saved, ctx))
+                        .thenReturn(saved));
     }
 
-    private Mono<UserEntity> applyClientProfile(UserEntity user, RegisterRequest request, UUID kernelUserId) {
+    private Mono<UserEntity> applyClientProfile(UserEntity user, RegisterRequest request, UUID kernelUserId,
+                                                String kernelPrincipal) {
         user.setFirstname(request.firstname());
         user.setLastname(request.lastname());
         user.setFullname(request.firstname() + " " + request.lastname());
@@ -262,9 +308,15 @@ public class AuthUseCaseImpl implements AuthUseCase {
         if (kernelUserId != null) {
             user.setKernelUserId(kernelUserId);
         }
+        if (kernelPrincipal != null && !kernelPrincipal.isBlank()) {
+            user.setKernelPrincipal(kernelPrincipal);
+        }
         return userRepository.save(user)
                 .doOnSuccess(saved -> eventPublisher.publishEvent(new AuditEvent("REGISTER_CLIENT", "AUTH",
-                        "New client: " + saved.getEmail())));
+                        "New client: " + saved.getEmail())))
+                .flatMap(saved -> KernelContextHolder.current()
+                        .flatMap(ctx -> syncClientToKernel(saved, ctx))
+                        .thenReturn(saved));
     }
 
     private Mono<RegisterClientResponse> handleExistingClientOnKernelRegister(UserEntity existing) {
@@ -311,11 +363,16 @@ public class AuthUseCaseImpl implements AuthUseCase {
         return userRepository.save(Objects.requireNonNull(user))
                 .doOnSuccess(u -> eventPublisher.publishEvent(new AuditEvent("REGISTER_CLIENT", "AUTH",
                         "New client: " + u.getEmail())))
+                .flatMap(saved -> syncClientToKernel(saved, KernelRequestContext.empty()).thenReturn(saved))
                 .map(u -> new RegisterClientResponse(u, false, CLIENT_REGISTERED_MESSAGE));
     }
 
     @Override
-    @Transactional
+    // EMAIL_NOT_VERIFIED est un ValidationException utilisé pour flow control
+    // (retour d'info à l'UI, pas une vraie erreur). Sans noRollbackFor, la
+    // transaction rollback et le pendingUser saved est perdu — ce qui casse
+    // ensuite le fix accountType='FREELANCE' du registerFreelance.
+    @Transactional(noRollbackFor = ValidationException.class)
     public Mono<OrganizationEntity> registerOrganization(OrgRegisterRequest request) {
         if (kernelProperties.isIntegrationEnabled()) {
             return kernelRegisterOrganization(request);
@@ -324,11 +381,16 @@ public class AuthUseCaseImpl implements AuthUseCase {
     }
 
     private Mono<OrganizationEntity> kernelRegisterOrganization(OrgRegisterRequest request) {
+        // Pattern Kernel : username strictement [A-Za-z0-9._-] (pas de @).
+        // Sans ça, Kernel génère silencieusement un placeholder pending-<uuid>
+        // et l'utilisateur ne peut plus se connecter avec son email d'origine.
+        String kernelUsername = KernelUsernameGenerator.fromEmail(request.email());
+
         Map<String, Object> signUpPayload = new HashMap<>();
         signUpPayload.put("tenantId", kernelProperties.getTenantId());
         signUpPayload.put("firstName", request.firstname());
         signUpPayload.put("lastName", request.lastname());
-        signUpPayload.put("username", request.email());
+        signUpPayload.put("username", kernelUsername);
         signUpPayload.put("email", request.email());
         signUpPayload.put("password", request.password());
         signUpPayload.put("accountType", "BUSINESS");
@@ -336,20 +398,41 @@ public class AuthUseCaseImpl implements AuthUseCase {
 
         return kernelAuthAdapter.signUp(signUpPayload)
                 .flatMap(signUpData -> {
+                    UUID kernelUserId = parseUuid(signUpData.path("id").asText(null));
                     String status = signUpData.path("status").asText(null);
+                    // Username effectivement retenu par Kernel (peut différer si collision)
+                    String effectivePrincipal = signUpData.path("username").asText(kernelUsername);
+
+                    // Attribuer OWNER au user dès le signup — indispensable pour que
+                    // l'onboarding (POST /api/organizations) fonctionne après verif email.
+                    Mono<Void> ensureOwner = kernelUserId != null
+                            ? kernelOwnerAssignmentService.assignOwnerRole(kernelUserId)
+                            : Mono.empty();
+
                     if ("EMAIL_VERIFICATION_REQUIRED".equals(status)) {
-                        if (easyRentalProperties.getOrg().isRequireEmailVerification()) {
-                            return Mono.error(new ValidationException(
-                                    "EMAIL_NOT_VERIFIED: Account created. "
-                                            + "Check your email to verify before signing in."));
-                        }
-                        return Mono.error(new ValidationException(
-                                "EMAIL_NOT_VERIFIED: Kernel created the account but email is not verified yet. "
-                                        + "Complete verification (scripts/kernel-verify-email.sh) then sign in. "
-                                        + "Staff recruitment never requires this step."));
+                        // Créer le user local avec les bons firstname/lastname AVANT de retourner
+                        // l'erreur — sinon au login suivant, un nouveau user est créé depuis le JWT
+                        // qui n'a pas ces champs → fallback sur email.
+                        UserEntity pendingUser = UserEntity.builder()
+                                .id(UUID.randomUUID())
+                                .email(request.email())
+                                .firstname(request.firstname())
+                                .lastname(request.lastname())
+                                .fullname((request.firstname() + " " + request.lastname()).trim())
+                                .role("ORGANIZATION")
+                                .kernelUserId(kernelUserId)
+                                .kernelPrincipal(effectivePrincipal)
+                                .hiredAt(java.time.LocalDateTime.now())
+                                .isNewRecord(true)
+                                .build();
+                        return userRepository.findByEmail(request.email())
+                                .switchIfEmpty(userRepository.save(pendingUser))
+                                .then(ensureOwner)
+                                .then(Mono.error(new ValidationException(
+                                        "EMAIL_NOT_VERIFIED: Account created. "
+                                                + "Check your email to verify before signing in.")));
                     }
                     String token = signUpData.path("accessToken").asText(null);
-                    UUID kernelUserId = parseUuid(signUpData.path("id").asText(null));
                     UUID kernelActorId = parseUuid(signUpData.path("actorId").asText(null));
                     if (token == null) {
                         return Mono.error(new ValidationException(
@@ -379,7 +462,15 @@ public class AuthUseCaseImpl implements AuthUseCase {
                                             .flatMap(savedUser -> {
                                                 savedUser.setKernelUserId(kernelUserId);
                                                 savedUser.setKernelActorId(actorId);
+                                                savedUser.setKernelPrincipal(effectivePrincipal);
                                                 savedUser.setRole("ORGANIZATION");
+                                                // Le sync from token JWT ne récupère pas firstName/lastName
+                                                // (pas dans le token) — les setter explicitement depuis la request
+                                                savedUser.setFirstname(request.firstname());
+                                                savedUser.setLastname(request.lastname());
+                                                savedUser.setFullname((request.firstname() + " "
+                                                        + request.lastname()).trim());
+                                                savedUser.setHiredAt(java.time.LocalDateTime.now());
                                                 return userRepository.save(savedUser);
                                             })
                                             .flatMap(savedUser -> {
@@ -474,6 +565,136 @@ public class AuthUseCaseImpl implements AuthUseCase {
                                                                 "New Org: " + o.getName() + " with plan FREE")));
                                     });
                                 })));
+    }
+
+    @Override
+    public Mono<OrganizationEntity> registerFreelance(RegisterFreelanceRequest request) {
+        String orgName = (request.firstname() + " " + request.lastname()).trim();
+        OrgRegisterRequest orgReq = new OrgRegisterRequest(
+                request.firstname(),
+                request.lastname(),
+                request.email(),
+                request.password(),
+                orgName);
+
+        return registerOrganization(orgReq)
+                // Cas nominal (mode local sans vérif email) : org retournée directement.
+                .flatMap(org -> markAsFreelance(org, request))
+                .flatMap(org -> createDefaultFreelanceAgency(org, request).thenReturn(org))
+                // Cas Kernel : registerOrganization jette EMAIL_NOT_VERIFIED avant que l'org
+                // soit créée. On mémorise quand même le flag freelance sur le user pending
+                // pour que l'org, quand elle sera créée à l'onboarding, hérite bien de
+                // accountType='FREELANCE'.
+                .onErrorResume(ValidationException.class, ex -> {
+                    String msg = ex.getMessage() != null ? ex.getMessage() : "";
+                    if (!msg.contains("EMAIL_NOT_VERIFIED")) {
+                        return Mono.error(ex);
+                    }
+                    return userRepository.findByEmail(request.email())
+                            .flatMap(user -> {
+                                user.setAccountType("FREELANCE");
+                                return userRepository.save(user);
+                            })
+                            .then(Mono.error(ex));
+                })
+                .doOnSuccess(o -> eventPublisher.publishEvent(new AuditEvent(
+                        "REGISTER_FREELANCE", "AUTH",
+                        "Nouveau freelance: " + o.getName() + " (city=" + request.city() + ")")));
+    }
+
+    private Mono<OrganizationEntity> markAsFreelance(OrganizationEntity org, RegisterFreelanceRequest request) {
+        org.setAccountType("FREELANCE");
+        org.setCity(request.city());
+        org.setPhone(request.phone());
+        if (request.planId() != null) {
+            org.setSubscriptionPlanId(request.planId());
+        }
+        return orgRepository.save(org);
+    }
+
+    private Mono<AgencyEntity> createDefaultFreelanceAgency(OrganizationEntity org, RegisterFreelanceRequest request) {
+        String city = request.city() != null && !request.city().isBlank() ? request.city() : "Principale";
+        // Freelance : l'agence porte le nom du freelance (org et agence représentent la même personne)
+        String freelanceName = (request.firstname() + " " + request.lastname()).trim();
+        AgencyEntity agency = AgencyEntity.builder()
+                .id(UUID.randomUUID())
+                .organizationId(org.getId())
+                .name(freelanceName)
+                .address(city)
+                .city(city)
+                .country("CM")
+                .phone(request.phone())
+                .email(request.email())
+                .managerId(org.getOwnerId())
+                .isNewRecord(true)
+                .build();
+        return agencyRepository.save(Objects.requireNonNull(agency));
+    }
+
+    @Override
+    public Mono<Void> requestEmailVerification() {
+        if (!kernelProperties.isIntegrationEnabled()) {
+            return Mono.empty();
+        }
+        return ReactiveSecurityContextHolder.getContext()
+                .map(ctx -> ctx.getAuthentication().getName())
+                .flatMap(email -> {
+                    String kernelToken = kernelSessionStore.resolve(email)
+                            .orElseThrow(() -> new com.yowyob.easyrental.shared.exception.ValidationException(
+                                    "SESSION_REQUIRED: Connectez-vous avant de demander la vérification email."));
+                    KernelRequestContext ctx = KernelRequestContext.builder()
+                            .bearerToken(java.util.Optional.of(kernelToken))
+                            .build();
+                    return kernelAuthAdapter.requestEmailVerification(ctx);
+                })
+                .then();
+    }
+
+    @Override
+    public Mono<Void> confirmEmailVerification(String verificationToken) {
+        if (!kernelProperties.isIntegrationEnabled()) {
+            return Mono.empty();
+        }
+        return ReactiveSecurityContextHolder.getContext()
+                .map(ctx -> ctx.getAuthentication().getName())
+                .flatMap(email -> {
+                    String kernelToken = kernelSessionStore.resolve(email)
+                            .orElseThrow(() -> new com.yowyob.easyrental.shared.exception.ValidationException(
+                                    "SESSION_REQUIRED: Connectez-vous avant de confirmer la vérification email."));
+                    KernelRequestContext ctx = KernelRequestContext.builder()
+                            .bearerToken(java.util.Optional.of(kernelToken))
+                            .build();
+                    return kernelAuthAdapter.confirmEmailVerification(verificationToken, ctx);
+                })
+                .then();
+    }
+
+    private Mono<Void> syncClientToKernel(UserEntity savedUser, KernelRequestContext ctx) {
+        if (!kernelProperties.isIntegrationEnabled()) {
+            return Mono.empty();
+        }
+        Map<String, Object> payload = new java.util.HashMap<>();
+        payload.put("firstName", savedUser.getFirstname() != null ? savedUser.getFirstname() : "");
+        payload.put("lastName", savedUser.getLastname() != null ? savedUser.getLastname() : "");
+        payload.put("email", savedUser.getEmail());
+        payload.put("thirdPartyType", "CLIENT");
+        return Mono.defer(() -> kernelTpAdapter.createClient(payload, ctx))
+                .flatMap(kernelData -> {
+                    String id = kernelData.path("id").asText(null);
+                    if (id != null) {
+                        try {
+                            savedUser.setKernelClientId(UUID.fromString(id));
+                            return userRepository.save(savedUser).then();
+                        } catch (IllegalArgumentException ex) {
+                            return Mono.empty();
+                        }
+                    }
+                    return Mono.empty();
+                })
+                .onErrorResume(ex -> {
+                    log.warn("Kernel tp-core sync failed (best-effort): {}", ex.getMessage());
+                    return Mono.empty();
+                });
     }
 
     private UUID parseUuid(String value) {
