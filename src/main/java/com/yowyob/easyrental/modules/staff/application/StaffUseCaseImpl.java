@@ -117,7 +117,7 @@ public class StaffUseCaseImpl implements StaffUseCase {
     public Mono<StaffInviteResponseDTO> provisionStaffToOrganization(UUID orgId, StaffInviteRequestDTO request) {
         if (!kernelProperties.isIntegrationEnabled()) {
             return Mono.error(new ValidationException(
-                    "Staff kernel provisioning requires kernel.integration.enabled=true"));
+                    "Staff kernel provisioning requires kernel.integration-enabled=true"));
         }
         return organizationRepository.findById(Objects.requireNonNull(orgId))
                 .switchIfEmpty(Mono.error(new ValidationException("Organisation non trouvée")))
@@ -304,6 +304,8 @@ public class StaffUseCaseImpl implements StaffUseCase {
     private KernelRequestContext orgKernelContext(OrganizationEntity org, KernelRequestContext ctx) {
         return KernelRequestContext.builder()
                 .bearerToken(ctx.bearerToken())
+                .tenantId(ctx.tenantId())
+                .userSession(ctx.userSession())
                 .organizationId(Optional.of(org.getKernelOrganizationId()))
                 .agencyId(ctx.agencyId())
                 .build();
